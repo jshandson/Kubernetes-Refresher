@@ -50,6 +50,7 @@ The control plane maintains global cluster state, responds to cluster events, an
 * **`etcd`**: A consistent, highly available distributed key-value store that serves as the ultimate source of truth for all cluster state and configuration data.
 * **`kube-scheduler`**: Continuously checks for newly created Pods that lack assigned compute nodes. It evaluates hardware requirements (CPU/RAM requests), node health, and placement constraints to select the optimal worker node.
 * **`kube-controller-manager`**: Compiles multiple background controller loops (Node Controller, ReplicaSet Controller, Endpoint Controller) that continuously reconcile actual state with desired state.
+* **`cloud-controller-manager`**: Decouples cloud-vendor-specific logic (such as provisioning cloud load balancers, virtual machine instances, and cloud storage routes) from the core Kubernetes controller manager.
 
 ### 2. Worker Nodes ("The Muscle")
 Worker nodes run on compute instances to host running application containers.
@@ -58,7 +59,13 @@ Worker nodes run on compute instances to host running application containers.
 * **`Container Runtime Interface (CRI)`**: The underlying execution engine (such as `containerd` or `CRI-O`) that pulls container images and runs container processes using Linux kernel primitives.
 * **`kube-proxy`**: A network agent running on each node that maintains network filtering rules (`iptables` or IPVS) to direct incoming service traffic to healthy target Pods.
 
-### 3. What Happens During `kubectl apply -f app.yaml`?
+### 3. Cluster Addons & Extensions
+While core components manage scheduling and execution, production clusters rely on standard addons:
+* **`CoreDNS`**: Serves as the internal cluster DNS server for automatic name resolution across Services.
+* **`CNI Plugins` (Container Network Interface)**: Network plugins (such as Calico, Cilium, or Flannel) that allocate IP addresses to Pods and enable secure Pod-to-Pod overlay networking across nodes.
+* **`CSI Drivers` (Container Storage Interface)**: Plugins that allow Kubernetes to attach and detach vendor-specific storage volumes (AWS EBS, GCP PD, Azure Disk).
+
+### 4. What Happens During `kubectl apply -f app.yaml`
 Understanding how components communicate clarifies the control plane lifecycle:
 
 1. **Submission**: `kubectl` submits the manifest to `kube-apiserver`.
@@ -182,26 +189,6 @@ While a `LoadBalancer` Service works well, provisioning a separate cloud load ba
 
 An **Ingress** acts as an intelligent Layer 7 reverse proxy. It consolidates external HTTP/HTTPS traffic routing, SSL/TLS termination, and path-based routing under a single public IP address.
 
-#### The 5-Step Ingress Request Flow
-```
-[ User Browser ]
-       │
-       ▼ (1. Public HTTP/HTTPS Request)
-[ Cloud Load Balancer ] (AWS ALB / GCP Load Balancer)
-       │
-       ▼ (2. Forwards to NodePort on Worker Nodes)
-[ Worker Node ] (kube-proxy / NodePort)
-       │
-       ▼ (3. Enters Ingress Controller)
-[ Ingress Controller Pod ] (e.g. NGINX, Traefik)
-       │
-       ▼ (4. Evaluates Host/Path Rules -> Selects Service)
-[ ClusterIP Service ] (Stable Internal Virtual IP)
-       │
-       ▼ (5. Routes to Target Pod)
-[ App Pod ] (Your application container)
-```
-
 ```yaml
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -232,51 +219,23 @@ Kubernetes enforces a clear separation between application container images, con
 ### 1. ConfigMaps vs. Secrets
 Configuration settings should never be baked directly into container images.
 
-* **`ConfigMap`**: Stores non-sensitive configuration data (environment variables, feature flags, configuration files) as key-value pairs.
-* **`Secret`**: Stores sensitive credentials (database passwords, API tokens, TLS certs) encoded in base64 and encrypted at rest in `etcd`.
+* **`ConfigMap`**: Stores non-sensitive configuration data as key-value pairs or configuration files.
+* **`Secret`**: Stores sensitive credentials (passwords, tokens, TLS certs). By default, Secrets are base64-encoded (obfuscation, not encryption), but can be **encrypted at rest in `etcd`** or managed via external secret operators. 
 
-#### Security Best Practice: Volume Mounting vs. Environment Variables
-Injecting Secrets as environment variables (`env`) can expose sensitive credentials in plain text inside container crash logs, process dumps, or debugging commands (`kubectl exec` / `env`). 
+> **Security Best Practice**: Injecting Secrets as environment variables can expose credentials in crash logs or child process dumps. Mounting Secrets as read-only volume files inside containers is the recommended production pattern.
 
-Mounting Secrets as **read-only volume files** inside containers is the recommended production pattern. Mounted secret files are stored in in-memory temporary filesystems (`tmpfs`) on the node, preventing sensitive data from touching physical node disks or leaking into crash logs.
+### 2. Persistent Storage (PV, PVC & StorageClass)
+Containers have ephemeral filesystems; when a container restarts, local changes are lost. Kubernetes abstracts storage through a two-tiered system:
 
-### 2. Decoupled Storage: PersistentVolume (PV) vs. PersistentVolumeClaim (PVC)
-Containers have ephemeral filesystems; when a container restarts, local changes are lost. Kubernetes abstracts storage into two distinct objects to separate infrastructure management from application development:
+1. **`PersistentVolume` (PV)**: A cluster-wide storage asset provisioned by administrators that captures low-level storage details (e.g., AWS EBS volume ID or NFS server path).
+2. **`PersistentVolumeClaim` (PVC)**: A namespaced request by a developer declaring storage requirements (capacity and access mode) without needing to know physical infrastructure details.
+3. **`StorageClass`**: Configures Container Storage Interface (CSI) drivers to support **dynamic volume provisioning**, automatically creating a physical storage disk whenever a new PVC is submitted.
 
-```
-  +-------------------------------------------------------------------------+
-  |                        CLUSTER INFRASTRUCTURE                           |
-  |                                                                         |
-  |  [ Physical Cloud Disk / SAN / NFS ] <--- Created by Admin / CSI        |
-  |                    ▲                                                    |
-  |                    │ (Underlying Storage Binding)                       |
-  |  [ PersistentVolume (PV) ] <------------ Cluster Asset (Capacity, Driver)|
-  +--------------------+----------------------------------------------------+
-                       ▲
-                       │ (1-to-1 Binding Loop)
-  +--------------------+----------------------------------------------------+
-  |                    ▼                     APPLICATION LAYER              |
-  |  [ PersistentVolumeClaim (PVC) ] <------ Developer Request (10Gi, RWO)   |
-  |                    ▲                                                    |
-  |                    │ (Mounted as Volume)                                |
-  |           [ Application Pod ]                                           |
-  +-------------------------------------------------------------------------+
-```
-
-1. **`PersistentVolume` (PV)**: A cluster-wide storage asset provisioned by administrators that captures low-level physical details (e.g., AWS EBS volume ID, NFS server path, storage capacity, and mount options).
-2. **`PersistentVolumeClaim` (PVC)**: A namespaced request by a developer declaring storage requirements (capacity and access mode) without needing to know physical cloud infrastructure details.
-
-### 3. Dynamic Volume Provisioning & StorageClasses
-Manual pre-creation of physical disks by administrators is inefficient. **Dynamic Volume Provisioning** automatically provisions cloud storage on demand whenever a developer submits a PVC.
-
-```
-[ Developer submits PVC ] ---> [ StorageClass ] ---> [ CSI Driver ] ---> [ Provisions Cloud Disk ]
-                                                                                   │
-[ Pod Mounts Storage ] <=== [ PVC Bound to PV ] <=== [ Auto-Creates PV Object ] <──┘
-```
-
-* **`StorageClass`**: An administrative resource defining the storage provider, quality of service (e.g., fast SSD vs. standard HDD), and reclaim policies.
-* **Container Storage Interface (CSI) Driver**: A cluster plugin that translates Kubernetes PVC specifications into cloud API calls (e.g., AWS EC2 `CreateVolume` API) to provision physical storage disks automatically.
+#### Volume Access Modes Cheat Sheet
+* **`ReadWriteOnce` (RWO)**: Mounted as read-write by a single cluster node.
+* **`ReadOnlyMany` (ROX)**: Mounted as read-only by many cluster nodes simultaneously.
+* **`ReadWriteMany` (RWX)**: Mounted as read-write by many cluster nodes simultaneously (requires shared network storage like NFS or Ceph).
+* **`ReadWriteOncePod` (RWOP)**: Mounted as read-write by a single Pod across the entire cluster.
 
 ```yaml
 apiVersion: v1
@@ -299,7 +258,7 @@ spec:
 Below is a complete multi-object manifest that combines configuration, persistent storage, workloads, networking, and ingress into a unified production template:
 
 ```yaml
-# 1. Configuration Settings
+# 1. Configuration Settings & Credentials
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -307,6 +266,14 @@ metadata:
 data:
   APP_ENV: "production"
   LOG_LEVEL: "info"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: app-secret
+type: Opaque
+stringData:
+  DB_PASSWORD: "SuperSecretProductionPassword123!"
 ---
 # 2. Database Storage Claim
 apiVersion: v1
@@ -346,6 +313,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: app-config
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secret
+                  key: DB_PASSWORD
 ---
 # 4. Internal ClusterIP Service
 apiVersion: v1
